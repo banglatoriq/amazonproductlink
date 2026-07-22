@@ -5,19 +5,93 @@ import re
 import json
 
 # পেজ কনফিগারেশন
-st.set_page_config(page_title="Amazon Scraper", page_icon="🛒")
+st.set_page_config(page_title="Amazon Scraper", page_icon="🛒", layout="centered")
 
 # Amazon ইমেজ URL গুলোতে সাইজ টোকেন থাকে (যেমন: ._AC_SX679_.)
 # এই টোকেন বাদ দিলে মূল full-resolution ইমেজ পাওয়া যায়।
 SIZE_TOKEN = re.compile(r"\._[A-Za-z0-9,_-]+_\.", re.IGNORECASE)
+
+# প্লেসহোল্ডার / স্প্রাইট / ট্র্যাকিং পিক্সেল বাদ দেওয়ার জন্য
+JUNK = ("grey-pixel", "transparent", "sprite", "pixel.gif", "1x1", "loading")
+
+
+def _unescape(u: str) -> str:
+    r"""JSON সোর্সে থাকা \/ কে / বানায়।"""
+    return u.replace("\\/", "/") if u else u
 
 
 def upgrade_image_url(url: str) -> str:
     """যেকোনো Amazon ইমেজ লিংককে সর্বোচ্চ রেজোলিউশনে রূপান্তর করে।"""
     if not url:
         return url
-    # ._AC_SX679_.jpg  ->  .jpg  (original/full-res)
-    return SIZE_TOKEN.sub(".", url)
+    return SIZE_TOKEN.sub(".", _unescape(url))
+
+
+def is_real_image(url: str) -> bool:
+    """placeholder/base64/sprite ইমেজ বাদ দেয়।"""
+    if not url or url.startswith("data:") or not url.startswith("http"):
+        return False
+    return not any(j in url.lower() for j in JUNK)
+
+
+def dedupe(items):
+    seen, out = set(), []
+    for x in items:
+        if x and x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
+def extract_videos(html, soup):
+    """প্রোডাক্টের সব ভিডিও (main gallery + description/A+) বের করে।"""
+    mp4, hls = [], []
+
+    # সোর্স কোড থেকে সরাসরি ভিডিও লিংক
+    for m in re.findall(r'"(https:[^"]+?\.mp4)"', html):
+        u = _unescape(m)
+        if "amazon" in u:
+            mp4.append(u)
+    for m in re.findall(r'"(https:[^"]+?\.m3u8)"', html):
+        u = _unescape(m)
+        if "amazon" in u:
+            hls.append(u)
+
+    # data-video-url অ্যাট্রিবিউট থেকে
+    for tag in soup.find_all(attrs={"data-video-url": True}):
+        u = _unescape(tag["data-video-url"])
+        (mp4 if u.endswith(".mp4") else hls).append(u)
+
+    return dedupe(mp4), dedupe(hls)
+
+
+def extract_description_media(soup):
+    """A+ Content / Product Description সেকশনের সব ইমেজ বের করে।"""
+    images = []
+    selectors = [
+        "#aplus", "#aplus_feature_div", "#aplusBrandStory_feature_div",
+        "#aplus3p_feature_div", "#dpx-aplus-product-description_feature_div",
+        "#productDescription",
+    ]
+    for sel in selectors:
+        container = soup.select_one(sel)
+        if not container:
+            continue
+
+        # <img> ট্যাগ (lazy-load হলে data-src / data-a-hires এ থাকে)
+        for img in container.find_all("img"):
+            src = (img.get("data-a-hires") or img.get("data-src")
+                   or img.get("data-old-hires") or img.get("src"))
+            if is_real_image(src):
+                images.append(upgrade_image_url(src))
+
+        # CSS background-image
+        for el in container.find_all(style=re.compile(r"background-image", re.I)):
+            m = re.search(r'url\((["\']?)(https:[^)"\']+)\1\)', el["style"])
+            if m and is_real_image(m.group(2)):
+                images.append(upgrade_image_url(m.group(2)))
+
+    return dedupe(images)
 
 
 def get_amazon_data(url):
@@ -32,7 +106,6 @@ def get_amazon_data(url):
     }
 
     try:
-        # একই session ব্যবহার + timeout দিলে ব্লক হওয়ার সম্ভাবনা কমে
         session = requests.Session()
         response = session.get(url, headers=headers, timeout=15)
 
@@ -46,42 +119,42 @@ def get_amazon_data(url):
         title = soup.find(id="productTitle")
         product_title = title.get_text(strip=True) if title else "Title Not Found"
 
-        # 2. High-resolution ইমেজ বের করা (মান অনুযায়ী সাজানো)
-        candidates = []  # (width*height, url) — বড় area আগে
+        # 2. Main gallery — high-resolution ইমেজ (area অনুযায়ী সাজানো)
+        candidates = []
 
-        # Method A: page source থেকে সব "hiRes" ইমেজ (সবচেয়ে ভালো মান)
+        # Method A: page source থেকে সব "hiRes" (সর্বোচ্চ মান)
         for m in re.findall(r'"hiRes":"(https:[^"]+?)"', html):
-            hires = m.encode().decode("unicode_escape")  # \/ -> /
-            candidates.append((10**9, upgrade_image_url(hires)))  # hiRes সর্বোচ্চ অগ্রাধিকার
+            candidates.append((10**9, upgrade_image_url(m)))
 
         # Method B: data-a-dynamic-image JSON থেকে সবচেয়ে বড় ভ্যারিয়েন্ট
         imgs = soup.find("img", {"id": "landingImage"})
         if imgs and imgs.get("data-a-dynamic-image"):
             try:
-                dyn = json.loads(imgs["data-a-dynamic-image"])  # {url: [w, h], ...}
+                dyn = json.loads(imgs["data-a-dynamic-image"])
                 for img_url, dims in dyn.items():
                     area = (dims[0] * dims[1]) if len(dims) == 2 else 0
                     candidates.append((area, upgrade_image_url(img_url)))
             except (json.JSONDecodeError, TypeError):
                 pass
 
-        # Method C: fallback — landingImage-এর সরাসরি src
+        # Method C: fallback — landingImage src
         if imgs and imgs.get("src"):
             candidates.append((0, upgrade_image_url(imgs["src"])))
 
-        # ডুপ্লিকেট বাদ দিয়ে area অনুযায়ী সাজানো
-        seen, gallery = set(), []
-        for _, img_url in sorted(candidates, key=lambda c: c[0], reverse=True):
-            if img_url not in seen:
-                seen.add(img_url)
-                gallery.append(img_url)
-
+        gallery = dedupe([u for _, u in sorted(candidates, key=lambda c: c[0], reverse=True)])
         image_url = gallery[0] if gallery else "https://via.placeholder.com/300?text=Image+Not+Found"
+
+        # 3. Videos + Description media
+        videos, streaming = extract_videos(html, soup)
+        description_images = extract_description_media(soup)
 
         return {
             "product_title": product_title,
             "image_url": image_url,
-            "gallery": gallery,  # সব high-res ইমেজের লিস্ট
+            "gallery": gallery,
+            "description_images": description_images,
+            "videos": videos,
+            "streaming_videos": streaming,
         }
 
     except requests.exceptions.Timeout:
@@ -92,8 +165,8 @@ def get_amazon_data(url):
 
 # --------- Streamlit UI ---------
 
-st.title("🛒 Amazon Product Info Extractor")
-st.write("Amazon এর প্রোডাক্ট লিংক নিচে দিয়ে high-resolution তথ্য দেখুন।")
+st.title("🛒 Amazon Product Media Extractor")
+st.write("Amazon প্রোডাক্ট লিংক দিন — high-res ইমেজ, ভিডিও ও description-এর সব media পাবেন।")
 
 url = st.text_input("Enter Amazon Product URL:", placeholder="Paste link here...")
 
@@ -112,13 +185,36 @@ if st.button("Get Data"):
             st.success("Product Found!")
             st.subheader(data["product_title"])
 
-            # মূল high-res ইমেজ (full width দিলে quality ভালো বোঝা যায়)
+            # ----- Main high-res image -----
             st.image(data["image_url"], caption="Highest-resolution image", use_container_width=True)
-            st.text_area("Image Link (full-res):", data["image_url"])
+            st.text_area("Main image link (full-res):", data["image_url"])
 
-            # বাকি সব ইমেজ (gallery)
+            # ----- All gallery images -----
             extra = data["gallery"][1:]
             if extra:
-                with st.expander(f"See all {len(data['gallery'])} images"):
+                with st.expander(f"🖼️ All product photos ({len(data['gallery'])})"):
                     st.image(extra, width=200)
-                    st.text_area("All image links:", "\n".join(data["gallery"]), height=120)
+                    st.text_area("All photo links:", "\n".join(data["gallery"]), height=120)
+
+            # ----- Videos -----
+            vids, hls = data["videos"], data["streaming_videos"]
+            if vids or hls:
+                st.markdown(f"### 🎬 Videos ({len(vids) + len(hls)})")
+                for v in vids:
+                    st.video(v)          # mp4 সরাসরি প্লে হয়
+                if hls:
+                    st.caption("Streaming (.m3u8) — direct links (browser player লাগবে):")
+                    st.text_area("Streaming video links:", "\n".join(hls), height=80)
+                if vids:
+                    st.text_area("Downloadable video links (.mp4):", "\n".join(vids), height=80)
+            else:
+                st.info("No product videos found.")
+
+            # ----- Description / A+ Content media -----
+            desc_imgs = data["description_images"]
+            if desc_imgs:
+                with st.expander(f"📄 Description / A+ Content images ({len(desc_imgs)})"):
+                    st.image(desc_imgs, width=250)
+                    st.text_area("Description image links:", "\n".join(desc_imgs), height=150)
+            else:
+                st.info("No description/A+ content images found.")
